@@ -178,6 +178,198 @@ async function verifyFirebaseIdToken(token, projectId) {
   if (!ok) throw Error("Invalid token signature");
   return { uid: payload.sub, email: payload.email || "", name: payload.name || "", picture: payload.picture || "" };
 }
+async function inflateBytes(bytes, format) {
+  if (typeof DecompressionStream === "undefined") return null;
+  const ds = new DecompressionStream(format);
+  const writer = ds.writable.getWriter();
+  writer.write(bytes);
+  writer.close();
+  const out = [];
+  const reader = ds.readable.getReader();
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    out.push(value);
+  }
+  const total = out.reduce((s, a) => s + a.length, 0);
+  const res = new Uint8Array(total);
+  let off = 0;
+  for (const a of out) { res.set(a, off); off += a.length; }
+  return res;
+}
+function decodeXmlEntities(s) {
+  return s.replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)));
+}
+async function extractDocxText(buf) {
+  const bytes = new Uint8Array(buf);
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let eocd = -1;
+  for (let i = bytes.length - 22; i >= Math.max(0, bytes.length - 65558); i--) {
+    if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd < 0) return { text: "", status: "unreadable", note: "Tệp DOCX không đúng định dạng ZIP." };
+  const cdOffset = dv.getUint32(eocd + 16, true);
+  const cdCount = dv.getUint16(eocd + 10, true);
+  let pos = cdOffset;
+  for (let i = 0; i < cdCount && pos + 46 <= bytes.length; i++) {
+    if (dv.getUint32(pos, true) !== 0x02014b50) break;
+    const method = dv.getUint16(pos + 10, true);
+    const compSize = dv.getUint32(pos + 20, true);
+    const nameLen = dv.getUint16(pos + 28, true);
+    const extraLen = dv.getUint16(pos + 30, true);
+    const cmtLen = dv.getUint16(pos + 32, true);
+    const localOff = dv.getUint32(pos + 42, true);
+    const name = new TextDecoder().decode(bytes.subarray(pos + 46, pos + 46 + nameLen));
+    pos += 46 + nameLen + extraLen + cmtLen;
+    if (name !== "word/document.xml") continue;
+    const lNameLen = dv.getUint16(localOff + 26, true);
+    const lExtraLen = dv.getUint16(localOff + 28, true);
+    const dataStart = localOff + 30 + lNameLen + lExtraLen;
+    const slice = bytes.subarray(dataStart, dataStart + compSize);
+    let xmlBytes = null;
+    if (method === 0) xmlBytes = slice;
+    else if (method === 8) xmlBytes = await inflateBytes(slice, "deflate-raw");
+    if (!xmlBytes) return { text: "", status: "unreadable", note: "Không giải nén được nội dung DOCX." };
+    const xml = new TextDecoder().decode(xmlBytes);
+    const paras = xml.split(/<\/w:p>/i).map(p => {
+      const runs = [...p.matchAll(/<w:t[^>]*>([\s\S]*?)<\/w:t>/gi)].map(m => decodeXmlEntities(m[1]));
+      return runs.join("").trim();
+    }).filter(Boolean);
+    const joined = paras.join("\n").trim();
+    if (!joined) return { text: "", status: "unreadable", note: "Tệp DOCX không có nội dung văn bản." };
+    const truncated = joined.length > 24000;
+    return { text: joined.slice(0, 24000), status: truncated ? "partial" : "read", note: truncated ? "Đã trích xuất 24.000 ký tự đầu của tệp DOCX." : "Đã trích xuất đầy đủ nội dung văn bản từ DOCX." };
+  }
+  return { text: "", status: "unreadable", note: "Không tìm thấy word/document.xml trong tệp DOCX." };
+}
+function decodePdfString(raw) {
+  let out = "";
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === "\\" && i + 1 < raw.length) {
+      const nxt = raw[++i];
+      if (nxt === "n") out += "\n";
+      else if (nxt === "r") out += " ";
+      else if (nxt === "t") out += "\t";
+      else if (/[0-7]/.test(nxt)) {
+        const oct = nxt + (raw[i + 1] && /[0-7]/.test(raw[i + 1]) ? raw[++i] : "") + (raw[i + 1] && /[0-7]/.test(raw[i + 1]) ? raw[++i] : "");
+        out += String.fromCharCode(parseInt(oct, 8));
+      } else out += nxt;
+    } else out += ch;
+  }
+  return out;
+}
+function extractPdfOperators(textStream) {
+  const chunks = [];
+  const btBlocks = textStream.match(/BT[\s\S]*?ET/g) || [textStream];
+  for (const blk of btBlocks) {
+    const tjMatches = blk.matchAll(/\((?:\\.|[^\\()])*\)\s*(?:Tj|'|")/g);
+    for (const m of tjMatches) {
+      const inner = m[0].replace(/^\(/, "").replace(/\)\s*(?:Tj|'|")$/, "");
+      chunks.push(decodePdfString(inner));
+    }
+    const tjArrays = blk.matchAll(/\[([\s\S]*?)\]\s*TJ/g);
+    for (const arr of tjArrays) {
+      const parts = [...arr[1].matchAll(/\((?:\\.|[^\\()])*\)/g)].map(x => decodePdfString(x[0].slice(1, -1)));
+      if (parts.length) chunks.push(parts.join(""));
+    }
+  }
+  return chunks.join(" ").replace(/[^\x20-\x7E\u00C0-\u1EF9\n\r\t]/g, " ").replace(/\s+/g, " ").trim();
+}
+async function extractPdfText(buf, env = {}) {
+  if (env.PDF_HELPER?.extract) {
+    try {
+      const info = await env.PDF_HELPER.extract(env._pdfFileId || null, buf);
+      const pageCount = Number(info?.pageCount) || 0;
+      const nonEmptyPages = Number(info?.nonEmptyPages) || 0;
+      const pages = Array.isArray(info?.pages) ? info.pages : [];
+      const fullText = pages.filter(p => p.text).map(p => `--- Trang ${p.page} ---\n${p.text}`).join("\n\n").trim();
+      const alphaCount = (fullText.match(/[a-zA-Z0-9\u00C0-\u1EF9]/g) || []).length;
+      if (alphaCount < 25 || nonEmptyPages === 0) {
+        return {
+          text: "",
+          fullText: "",
+          pageCount,
+          nonEmptyPages: 0,
+          status: "unreadable",
+          note: `PDF gồm ${pageCount || "?"} trang nhưng chưa có lớp văn bản (PDF scan/ảnh). Hãy bấm 'AI đọc toàn bộ sách' hoặc dán mục lục vào ô Ghi chú.`
+        };
+      }
+      const fullCoverage = pageCount > 0 && nonEmptyPages >= Math.max(1, Math.floor(pageCount * 0.7));
+      return {
+        text: fullText.slice(0, 24000),
+        fullText,
+        pageCount,
+        nonEmptyPages,
+        status: fullCoverage ? "read" : "partial",
+        note: fullCoverage
+          ? `Đã trích xuất đầy đủ ${nonEmptyPages}/${pageCount} trang (${fullText.length.toLocaleString("vi-VN")} ký tự).`
+          : `Đã trích xuất văn bản từ ${nonEmptyPages}/${pageCount} trang (${fullText.length.toLocaleString("vi-VN")} ký tự); phần còn lại có thể là trang ảnh.`
+      };
+    } catch {}
+  }
+  const bytes = new Uint8Array(buf);
+  const latin = new TextDecoder("latin1").decode(bytes);
+  const collected = [];
+  let streamCount = 0, failedStreams = 0;
+  const streamRe = /<<([\s\S]*?)>>\s*stream\r?\n([\s\S]*?)\r?\nendstream/g;
+  for (const m of latin.matchAll(streamRe)) {
+    streamCount++;
+    const dict = m[1], startOff = m.index + m[0].indexOf("stream") + 6;
+    const rawBody = m[2];
+    let textChunk = "";
+    if (/\/FlateDecode/i.test(dict)) {
+      const bodyStart = latin[startOff] === "\r" && latin[startOff + 1] === "\n" ? startOff + 2 : latin[startOff] === "\n" ? startOff + 1 : startOff;
+      const bodyEnd = bodyStart + rawBody.length;
+      const rawBytes = bytes.subarray(bodyStart, bodyEnd);
+      try {
+        const dec = await inflateBytes(rawBytes, "deflate");
+        if (dec) textChunk = extractPdfOperators(new TextDecoder("latin1").decode(dec));
+      } catch { failedStreams++; }
+    } else if (!/\/Image|\/DCTDecode|\/JPXDecode/i.test(dict)) {
+      textChunk = extractPdfOperators(rawBody);
+    }
+    if (textChunk) collected.push(textChunk);
+  }
+  if (!streamCount) {
+    const direct = extractPdfOperators(latin);
+    if (direct) collected.push(direct);
+  }
+  const merged = collected.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+  const alphaCount = (merged.match(/[a-zA-Z0-9\u00C0-\u1EF9]/g) || []).length;
+  if (alphaCount < 25) {
+    return { text: "", fullText: "", status: "unreadable", note: "PDF chưa có lớp văn bản đọc được (có thể là PDF scan/ảnh). Hãy bấm 'AI đọc toàn bộ sách' hoặc dán ghi chú bổ sung." };
+  }
+  const truncated = merged.length > 24000;
+  const partial = truncated || (failedStreams > 0 && failedStreams >= streamCount / 2);
+  return {
+    text: merged.slice(0, 24000),
+    fullText: merged,
+    status: partial ? "partial" : "read",
+    note: truncated ? `Đã trích xuất toàn bộ ${merged.length.toLocaleString("vi-VN")} ký tự văn bản từ lớp chữ của PDF.` : partial ? "Đọc được một phần văn bản trong PDF." : "Đã trích xuất văn bản từ lớp chữ của PDF."
+  };
+}
+async function extractDocumentText(filename, buf, env = {}) {
+  const lower = String(filename || "").toLowerCase();
+  if (/\.(txt|md|csv|json)$/i.test(lower)) {
+    const raw = new TextDecoder().decode(buf).trim();
+    const truncated = raw.length > 24000;
+    return { text: raw.slice(0, 24000), fullText: raw, status: raw ? (truncated ? "partial" : "read") : "unreadable", note: truncated ? `Đã đọc ${raw.length.toLocaleString("vi-VN")} ký tự (hiển thị 24.000 ký tự đầu để xem trước).` : raw ? "Đã đọc toàn bộ nội dung tệp văn bản." : "Tệp văn bản trống." };
+  }
+  if (/\.docx$/i.test(lower)) {
+    try {
+      const r = await extractDocxText(buf);
+      return { ...r, fullText: r.text || "" };
+    } catch { return { text: "", fullText: "", status: "unreadable", note: "Không thể đọc cấu trúc tệp DOCX." }; }
+  }
+  if (/\.pdf$/i.test(lower)) {
+    try { return await extractPdfText(buf, env); } catch { return { text: "", fullText: "", status: "unreadable", note: "Không thể giải mã tệp PDF." }; }
+  }
+  if (/\.(png|jpe?g|webp|gif)$/i.test(lower)) {
+    return { text: "", fullText: "", status: "reference", note: "Ảnh được lưu để tham khảo. Bạn có thể bấm 'AI đọc toàn bộ sách' hoặc nhập nội dung vào ô Ghi chú." };
+  }
+  return { text: "", fullText: "", status: "unsupported", note: "Định dạng này hiện chỉ lưu để tham khảo, chưa hỗ trợ trích xuất văn bản tự động." };
+}
 function storageStatus(env) {
   return {backend:env.DATA_BACKEND==="firestore"?"firestore":"d1",firebaseConfigured:!!env.FIREBASE_ALDEN_PROJECT_ID&&!!env.FIREBASE_SERVICE_ACCOUNT_JSON,projectId:env.FIREBASE_ALDEN_PROJECT_ID||null,files:"r2",migrationLocked:env.DATA_MIGRATION_LOCK==="true"};
 }

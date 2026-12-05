@@ -6,3 +6,7 @@ site.tar.gz
 .dev.vars*
 outputs/
 .alden-data/
+.antigravity/
+.aistudio/
+.agents/
+.vscode/
